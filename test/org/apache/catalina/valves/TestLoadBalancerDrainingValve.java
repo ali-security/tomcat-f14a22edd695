@@ -61,6 +61,11 @@ public class TestLoadBalancerDrainingValve {
                 { "//evil.com/path", "/evil.com/path" },
                 { "///evil.com", "/evil.com" },
                 { "//", "/" },
+                // Browsers treat \ as / so leading backslashes must be collapsed too
+                { "/\\evil.com", "/evil.com" },
+                { "\\/evil.com", "/evil.com" },
+                { "\\\\evil.com", "/evil.com" },
+                { "//\\\\evil.com", "/evil.com" },
                 // Removing the session ID path parameter must not create
                 // multiple leading slashes
                 { "/;JSESSIONID=x/evil.com", "/evil.com" },
