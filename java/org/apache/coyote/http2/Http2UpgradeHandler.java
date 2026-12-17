@@ -110,6 +110,9 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     // Simple state machine (sequence of states)
     private AtomicReference<ConnectionState> connectionState = new AtomicReference<>(ConnectionState.NEW);
     private volatile long pausedNanoTime = Long.MAX_VALUE;
+    // Set once the client's connection preface has been received. When the preface is read asynchronously, a call to
+    // upgradeDispatch() may be made before this is the case.
+    private volatile boolean prefaceReceived = false;
 
     /**
      * Remote settings are settings defined by the client and sent to Tomcat
@@ -267,8 +270,11 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         // Send the initial settings frame
         writeSettings();
 
-        // Make sure the client has sent a valid connection preface before we
-        // send the response to the original request over HTTP/2.
+        /*
+         * Make sure the client has sent a valid connection preface before we send the response to the original request
+         * over HTTP/2. Note that in the async case, the call below will return immediately and there will be a call
+         * back once the preface has been fully read.
+         */
         try {
             parser.readConnectionPreface(webConnection, stream);
         } catch (Http2Exception e) {
@@ -286,6 +292,15 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
     protected void processConnection(WebConnection webConnection, Stream stream) {
+        /*
+         * The connection preface has been received. Allow the connection to determine the read timeout.
+         *
+         * This must not be done before the preface has been received. If the preface is read asynchronously,
+         * init() returns before the preface has been received and the read timeout must remain in place until it has.
+         */
+        socketWrapper.setReadTimeout(-1);
+        prefaceReceived = true;
+
         // Send a ping to get an idea of round trip time as early as possible
         try {
             pingManager.sendPing(true);
@@ -434,6 +449,19 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
         try {
             switch(status) {
             case OPEN_READ:
+                if (!prefaceReceived) {
+                    /*
+                     * The connection preface is being read asynchronously (a direct HTTP/2 connection or a
+                     * connection that used ALPN) and has not been received yet. The read for it is already
+                     * pending and, once it has completed, frame processing will be started by a further call to
+                     * this method.
+                     *
+                     * Do not start reading frames now. Starting a read here would replace the read timeout that
+                     * applies while waiting for the preface.
+                     */
+                    result = SocketState.ASYNC_IO;
+                    break;
+                }
                 synchronized (socketWrapper) {
                     if (socketWrapper.canWrite()) {
                         // Only send a ping if there is no other data waiting to be sent.
@@ -1003,6 +1031,27 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
 
+    /*
+     * Removes the given stream from the backlog (if present) along with any outstanding allocation request. Returns any
+     * allocation that had been made to the stream but not yet used so the caller can return it to the connection
+     * window.
+     */
+    int removeFromBackLog(Stream stream) {
+        // Same lock order as reserveWindowSize()
+        synchronized (stream) {
+            synchronized (this) {
+                int made = stream.getConnectionAllocationMade();
+                if (backLogStreams.remove(stream)) {
+                    backLogSize -= stream.getConnectionAllocationRequested();
+                }
+                stream.setConnectionAllocationRequested(0);
+                stream.setConnectionAllocationMade(0);
+                return made;
+            }
+        }
+    }
+
+
     int reserveWindowSize(Stream stream, int reservation, boolean block) throws IOException {
         // Need to be holding the stream lock so releaseBacklog() can't notify
         // this thread until after this thread enters wait()
@@ -1335,7 +1384,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
 
-    private void close() {
+    void close() {
         ConnectionState previous = connectionState.getAndSet(ConnectionState.CLOSED);
         if (previous == ConnectionState.CLOSED) {
             // Already closed
